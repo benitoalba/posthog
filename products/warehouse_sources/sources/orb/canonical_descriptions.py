@@ -244,4 +244,96 @@ CANONICAL_DESCRIPTIONS: CanonicalDescriptions = {
             "created_at": "The time at which the schedule entry was created.",
         },
     },
+    "SubscriptionUsage": {
+        "description": "A day-by-day series of each subscription's usage per billable metric over its current "
+        "billing period, in usage units rather than a currency. Quantities are cumulative from the start of "
+        "the billing period. Synced per subscription as a full refresh.",
+        "docs_url": "https://docs.withorb.com/api-reference/subscription/fetch-subscription-usage",
+        "columns": {
+            "subscription_id": "The Orb ID of the subscription that the usage belongs to.",
+            "billable_metric_id": "The Orb ID of the billable metric that the usage is measured with.",
+            "billable_metric_name": "The name of the billable metric.",
+            "view_mode": "Whether quantities are cumulative from the start of the billing period or per window.",
+            "quantity": "The usage quantity of the billable metric for the window.",
+            "timeframe_start": "The start of the window, inclusive.",
+            "timeframe_end": "The end of the window, exclusive.",
+        },
+    },
+    "SubscriptionChanges": {
+        "description": "Subscription changes: proposed changes to a subscription that can be previewed, then "
+        "applied or cancelled before they expire.",
+        "docs_url": "https://docs.withorb.com/api-reference/subscription-change/list-subscription-changes",
+        "columns": {
+            "id": "Orb-assigned unique identifier for the subscription change.",
+            "subscription_id": "The Orb ID of the subscription that the change applies to.",
+            "status": "The status of the change: pending, applied or cancelled.",
+            "expiration_time": "The time at which a pending change is cancelled and can no longer be applied.",
+            "applied_at": "The time at which the change was applied.",
+            "cancelled_at": "The time at which the change was cancelled.",
+        },
+    },
+    "DimensionalPriceGroups": {
+        "description": "Dimensional price groups, which partition the result of a billable metric by a set of "
+        "dimensions so that prices in the group can charge differently per partition.",
+        "docs_url": "https://docs.withorb.com/api-reference/dimensional-price-group/list-dimensional-price-groups",
+        "columns": {
+            "id": "Orb-assigned unique identifier for the dimensional price group.",
+            "name": "The name of the dimensional price group.",
+            "external_dimensional_price_group_id": "Your own alias for the dimensional price group.",
+            "billable_metric_id": "The billable metric that all prices in the group are computed with.",
+            "dimensions": "The dimensions that the group is defined over.",
+            "price_count": "The number of prices in the group, excluding archived prices and subscription overrides.",
+            "metadata": "User-defined key/value pairs attached to the dimensional price group.",
+        },
+    },
+    "LicenseTypes": {
+        "description": "License types, which group the licenses of seat-based plans and set the key that "
+        "license usage is grouped by.",
+        "docs_url": "https://docs.withorb.com/api-reference/licensetype/list-license-types",
+        "columns": {
+            "id": "Orb-assigned unique identifier for the license type.",
+            "name": "The name of the license type.",
+            "grouping_key": "The key used to group licenses of this type, typically a user identifier field.",
+        },
+    },
+    "Licenses": {
+        "description": "Licenses: the seats assigned on each subscription. Synced per subscription as a full refresh.",
+        "docs_url": "https://docs.withorb.com/api-reference/license/list-licenses",
+        "columns": {
+            "id": "Orb-assigned unique identifier for the license.",
+            "subscription_id": "The Orb ID of the subscription that the license belongs to.",
+            "license_type_id": "The Orb ID of the license type of the license.",
+            "external_license_id": "Your own identifier for the license.",
+            "status": "The status of the license: active or inactive.",
+            "start_date": "The time at which the license starts.",
+            "end_date": "The time at which the license ends, or null while it stays active.",
+        },
+    },
+    "CreditTopUps": {
+        "description": "Active credit top-ups of each customer. While a top-up is active, Orb adds the top-up "
+        "amount to the customer's credit balance whenever the balance falls to the threshold.",
+        "docs_url": "https://docs.withorb.com/api-reference/credit/list-top-ups",
+        "columns": {
+            "id": "Orb-assigned unique identifier for the top-up.",
+            "customer_id": "The Orb ID of the customer that the top-up belongs to.",
+            "currency": "The currency or custom pricing unit of the top-up.",
+            "threshold": "The balance at or below which the top-up is triggered.",
+            "amount": "The amount added to the balance each time the top-up is triggered.",
+            "per_unit_cost_basis": "How much, in the customer's currency, is charged for each unit.",
+            "invoice_settings": "Settings for the invoices that triggered top-ups generate.",
+            "expires_after": "The number of days or months after which the credits of the top-up expire.",
+            "expires_after_unit": "The unit of expires_after: day or month.",
+        },
+    },
+    "CouponSubscriptions": {
+        "description": "Subscriptions that redeemed each coupon, including archived coupons. Each row is a full "
+        "subscription object, tagged with the coupon ID.",
+        "docs_url": "https://docs.withorb.com/api-reference/coupon/list-coupon-subscriptions",
+        "columns": {
+            "coupon_id": "The Orb ID of the coupon that the subscription redeemed.",
+            "id": "Orb-assigned unique identifier for the subscription.",
+            "redeemed_coupon": "The coupon redeemed on the subscription.",
+            "created_at": "The creation time of the subscription.",
+        },
+    },
 }

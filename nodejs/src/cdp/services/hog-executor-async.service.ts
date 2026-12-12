@@ -1,5 +1,3 @@
-import { DateTime } from 'luxon'
-
 import { instrumented } from '~/common/tracing/tracing-utils'
 import { parseJSON } from '~/common/utils/json-parse'
 import { logger } from '~/common/utils/logger'
@@ -15,18 +13,23 @@ import type {
     MinimalAppMetric,
     MinimalLogEntry,
 } from '../types'
-import { createAddLogFunction, destinationE2eLagMsSummary } from '../utils'
+import { isEmailQueue } from '../types'
+import { createAddLogFunction, destinationE2eLagMsSummary, logEntry } from '../utils'
 import { resolveAwsSigV4Credentials, signAwsRequest } from '../utils/aws-sigv4'
 import {
     MAX_FETCH_RESPONSE_BYTES,
     cdpTrackedFetch,
     fetchErrorDetail,
+    getNextRetryTime,
     isFetchResponseRetriable,
+    parseRetryAfterMs,
 } from '../utils/cdp-fetch'
+import { resolveHmacSha256Secret, signHmacSha256Request } from '../utils/hmac-sha256-signature'
 import { createInvocationResult } from '../utils/invocation-utils'
 import { isNonFailureStatus } from '../utils/non-failure-status-codes'
+import { overrideHeaders } from '../utils/override-headers'
 import { ScopedServiceJwt } from '../utils/scoped-service-jwt'
-import { mergeSecretHeaders, resolveSecretHeaders } from '../utils/secret-headers'
+import { resolveSecretHeaders } from '../utils/secret-headers'
 import { resolveStandardWebhooksKey, signStandardWebhooksRequest } from '../utils/standard-webhooks'
 import { HogExecutorExecuteOptions, HogExecutorPreviousResult, HogExecutorService } from './hog-executor.service'
 import { HogInputsService } from './hog-inputs.service'
@@ -39,8 +42,10 @@ import {
 import { EmailService } from './messaging/email.service'
 import { PushNotificationService } from './messaging/push-notification.service'
 import { RecipientTokensService, preferencesTokenSourceForInvocation } from './messaging/recipient-tokens.service'
+import { AdmissionStage, DEACTIVATED_RUN_CANCELED, OrganizationAdmission } from './organization-admission'
 import {
     SELF_LOOP_MAX_DEPTH,
+    canCarrySelfLoopDepth,
     getSelfLoopDepth,
     injectSelfLoopDepth,
     isPostHogIngestUrl,
@@ -75,6 +80,7 @@ export interface HogExecutorAsyncDependencies {
 export type HogExecutorExecuteAsyncOptions = HogExecutorExecuteOptions & {
     maxAsyncFunctions?: number
     maxFetchRetries?: number
+    admissionStage?: AdmissionStage
     // Set only by the editor's test panel ("Run test"), marking this invocation as a test send. Two
     // effects: emails run inline via EmailService instead of routing to the email queue (the test
     // endpoint executes in-process and never enqueues to cyclotron, so routing would leave the job
@@ -95,7 +101,8 @@ export class HogExecutorAsyncService {
     constructor(
         public readonly hogExecutor: HogExecutorService,
         private config: HogExecutorAsyncConfig,
-        private deps: HogExecutorAsyncDependencies
+        private deps: HogExecutorAsyncDependencies,
+        public organizationAdmission?: OrganizationAdmission
     ) {}
 
     @instrumented('hog-executor.executeWithAsyncFunctions')
@@ -103,6 +110,10 @@ export class HogExecutorAsyncService {
         invocation: CyclotronJobInvocationHogFunction,
         options?: HogExecutorExecuteAsyncOptions
     ): Promise<CyclotronJobInvocationResult<CyclotronJobInvocationHogFunction>> {
+        const canceled = this.organizationAdmission?.admit(invocation, options?.admissionStage).canceled
+        if (canceled) {
+            return canceled
+        }
         let asyncFunctionCount = 0
         const maxAsyncFunctions = options?.maxAsyncFunctions ?? 1
 
@@ -147,7 +158,7 @@ export class HogExecutorAsyncService {
                 // back to hogflow will be when overall execution time exceeds the
                 // budget, to avoid blocking the queue.
                 if (queueParamsType === 'fetch') {
-                    if (invocation.queue === 'email') {
+                    if (isEmailQueue(invocation.queue)) {
                         // Intermediate results clone away queueMetadata (createInvocationResult
                         // drops it unless the target queue is passed explicitly), so read the
                         // stash through the entry invocation too — it still carries the row's copy.
@@ -168,13 +179,13 @@ export class HogExecutorAsyncService {
                         nextInvocation,
                         options?.isTest ?? false
                     )
-                    if (invocation.queue === 'email' && !result.finished) {
+                    if (isEmailQueue(invocation.queue) && !result.finished) {
                         this.keepPushRetryInEmailQueueOrder(result, invocation)
                     }
                 } else if (queueParamsType === 'email') {
                     // Route to the email queue unless this is a test run: tests execute in-process and
                     // never enqueue, so routing would leave the job unworked.
-                    const routeToEmailQueue = invocation.queue !== 'email' && !options?.isTest
+                    const routeToEmailQueue = !isEmailQueue(invocation.queue) && !options?.isTest
                     if (routeToEmailQueue) {
                         // Stash the entry invocation's priority as the origin, not nextInvocation's:
                         // an earlier execute()/executeFetch() in this loop cloned the invocation and
@@ -186,12 +197,14 @@ export class HogExecutorAsyncService {
                         // through routeEmailToQueue's classification. Refresh the priority from
                         // the current action's metadata so a throttle retry re-queues under this
                         // send's class rather than the previous email action's.
-                        if (invocation.queue === 'email') {
+                        if (isEmailQueue(invocation.queue)) {
                             nextInvocation.queueMetadata = invocation.queueMetadata
                             nextInvocation.queuePriority = getEmailQueuePriority(nextInvocation.hogFunction.metadata)
                         }
                         // isTest is forwarded so a test send stays out of the email's engagement tracking.
-                        result = await this.deps.emailService.executeSendEmail(nextInvocation, options?.isTest ?? false)
+                        result =
+                            this.organizationAdmission?.canceledRun(nextInvocation) ??
+                            (await this.deps.emailService.executeSendEmail(nextInvocation, options?.isTest ?? false))
                     }
                 } else {
                     throw new Error(`Unknown queue type: ${queueParamsType}`)
@@ -237,13 +250,17 @@ export class HogExecutorAsyncService {
      */
     async execute(
         invocation: CyclotronJobInvocationHogFunction,
-        options: HogExecutorExecuteOptions = {},
+        options: HogExecutorExecuteAsyncOptions = {},
         previousResult: HogExecutorPreviousResult = {},
         // Callers outside executeWithAsyncFunctions' loop (e.g. the source-webhooks consumer)
         // run at most one async step per execute() call already, so a no-op budget is safe there.
         consumeInlineAsyncBudget: () => void = () => {}
     ): Promise<CyclotronJobInvocationResult<CyclotronJobInvocationHogFunction>> {
-        return this.hogExecutor.execute(
+        const admission = this.organizationAdmission?.admit(invocation, options.admissionStage)
+        if (admission?.canceled) {
+            return admission.canceled
+        }
+        const result = await this.hogExecutor.execute(
             invocation,
             {
                 ...options,
@@ -260,6 +277,11 @@ export class HogExecutorAsyncService {
                     ...options.functions,
                 },
                 onAsyncFunction: async ({ name, args, globals }, result) => {
+                    if (admission?.warehouseWritesOnly && name !== 'produceToWarehouseWebhooks') {
+                        Object.assign(result, { finished: true, canceled: true })
+                        result.logs.push(logEntry('info', DEACTIVATED_RUN_CANCELED))
+                        return
+                    }
                     const handler = getAsyncFunctionHandler(name)
                     if (!handler) {
                         throw new Error(`Unknown async function '${name}'`)
@@ -287,6 +309,10 @@ export class HogExecutorAsyncService {
             },
             previousResult
         )
+        if (admission?.warehouseWritesOnly) {
+            result.capturedPostHogEvents = []
+        }
+        return result
     }
 
     /**
@@ -410,15 +436,43 @@ export class HogExecutorAsyncService {
         headers = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, replaceTokens(value)]))
         params.url = replaceTokens(params.url)
 
+        const failSigning = (error: string): CyclotronJobInvocationResult<CyclotronJobInvocationHogFunction> => {
+            addLog('error', error)
+            result.error = new Error(error)
+            result.finished = true
+            return result
+        }
+
+        let signedHeaders = headers
+
+        // Secret headers are merged before signing so that the signatures cover them, and they are never written
+        // back to queueParameters, so every attempt resolves them again from the hog function.
+        if (params.secret_headers_input) {
+            const resolved = resolveSecretHeaders(params.secret_headers_input, invocation.hogFunction)
+            if (!resolved.ok) {
+                return failSigning(resolved.error)
+            }
+            signedHeaders = overrideHeaders(signedHeaders, resolved.headers)
+        }
+
         // Bound event-forwarding loops: a fetch back into this project's own ingestion
         // endpoint re-enters the pipeline and can re-trigger this same function. The
         // ingest-URL check gates the team lookup so external fetches (the common case) pay
         // nothing, and the whole block fails open - the guard must never break a destination
-        // it was only meant to protect.
+        // it was only meant to protect. It runs after the secret headers merge, where a capture v1
+        // token may sit, and before signing, because the signatures cover the body it rewrites.
         if (isPostHogIngestUrl(params.url)) {
             try {
                 const team = await this.deps.teamManager.getTeam(invocation.teamId)
-                if (team && isSelfReferentialIngestFetch({ url: params.url, body: params.body, team })) {
+                if (
+                    team &&
+                    isSelfReferentialIngestFetch({
+                        url: params.url,
+                        body: params.body,
+                        headers: signedHeaders,
+                        team,
+                    })
+                ) {
                     // Depth is counted per function id, so this destination is bounded only
                     // by how many times IT has re-fed itself - an event that merely passed
                     // through other functions can never trip the guard for it.
@@ -433,6 +487,18 @@ export class HogExecutorAsyncService {
                             `Refusing to fetch a PostHog ingestion endpoint using this project's own API key - this destination's event-forwarding loop has already repeated ${SELF_LOOP_MAX_DEPTH} times. To capture an event back into this project use the 'postHogCapture' helper, or to enrich incoming events use a transformation.`
                         )
                         result.error = new Error('Self-referential event-forwarding loop blocked at max depth')
+                        result.finished = true
+                        return result
+                    }
+                    if (!canCarrySelfLoopDepth(params.url, params.body)) {
+                        selfLoopGuardCounter.inc({ mode: 'enforce', action: 'blocked_uncountable' })
+                        addLog(
+                            'error',
+                            `Refusing to fetch a PostHog ingestion endpoint using this project's own API key, because the request body is not a batch of JSON event objects and this destination's event-forwarding loop cannot be counted. Send every event in 'batch' as a JSON object, or use the 'postHogCapture' helper to capture an event back into this project.`
+                        )
+                        result.error = new Error(
+                            'Self-referential ingest fetch blocked because its loop cannot be counted'
+                        )
                         result.finished = true
                         return result
                     }
@@ -455,42 +521,11 @@ export class HogExecutorAsyncService {
         // regenerated here and never persisted back to queueParameters. Credential
         // resolution + missing-input handling live in `aws-sigv4.ts` — see
         // `resolveAwsSigV4Credentials` for the encrypted_inputs/inputs lookup order.
-        const failSigning = (error: string): CyclotronJobInvocationResult<CyclotronJobInvocationHogFunction> => {
-            addLog('error', error)
-            result.error = new Error(error)
-            result.finished = true
-            return result
-        }
-
-        let signedHeaders = headers
-
-        // Secret headers are merged before signing so that the signatures cover them, and they are never written
-        // back to queueParameters, so every attempt resolves them again from the hog function.
-        if (params.secret_headers_input) {
-            const resolved = resolveSecretHeaders(params.secret_headers_input, invocation.hogFunction)
-            if (!resolved.ok) {
-                return failSigning(resolved.error)
-            }
-            signedHeaders = mergeSecretHeaders(signedHeaders, resolved.headers)
-        }
-
-        if (params.aws_sigv4) {
-            const resolved = resolveAwsSigV4Credentials(params.aws_sigv4, invocation.hogFunction)
-            if (!resolved.ok) {
-                return failSigning(resolved.error)
-            }
-            signedHeaders = signAwsRequest({
-                method,
-                url: params.url,
-                body: params.body ?? '',
-                headers: signedHeaders,
-                credentials: resolved.credentials,
-            })
-        }
+        const sentBody = ['GET', 'HEAD'].includes(method) ? '' : (params.body ?? '')
 
         // Standard Webhooks signatures embed a timestamp the receiver checks
-        // against a tolerance window (5 minutes in the reference libraries), so
-        // like AWS SigV4 above they are computed immediately before each attempt
+        // against a tolerance window (5 minutes in the reference libraries), so they
+        // are computed immediately before each attempt
         // and never persisted back to queueParameters. The `webhook-id` the
         // receiver dedupes on is the exception: it comes from the queue payload,
         // which the retry path preserves, so it stays constant across attempts.
@@ -501,18 +536,54 @@ export class HogExecutorAsyncService {
             }
             signedHeaders = signStandardWebhooksRequest({
                 webhookId: params.standard_webhooks.webhook_id,
-                body: params.body ?? '',
+                body: sentBody,
                 headers: signedHeaders,
                 key: resolved.key,
             })
         }
 
-        const fetchParams: FetchOptions = { method, headers: signedHeaders }
-
-        if (!['GET', 'HEAD'].includes(method) && params.body) {
-            fetchParams.body = params.body
+        if (params.hmac_sha256) {
+            if (!sentBody) {
+                return failSigning(
+                    'HMAC-SHA256 signing failed: this format signs only the request body, and this request sends none, so every request would carry the same signature. Send a body with POST or PUT, or use Standard Webhooks, which also signs a delivery id and a timestamp.'
+                )
+            }
+            const resolved = resolveHmacSha256Secret(params.hmac_sha256, invocation.hogFunction)
+            if (!resolved.ok) {
+                return failSigning(resolved.error)
+            }
+            signedHeaders = signHmacSha256Request({
+                webhookId: params.hmac_sha256.webhook_id,
+                body: sentBody,
+                headers: signedHeaders,
+                secret: resolved.secret,
+            })
         }
 
+        if (params.aws_sigv4) {
+            const resolved = resolveAwsSigV4Credentials(params.aws_sigv4, invocation.hogFunction)
+            if (!resolved.ok) {
+                return failSigning(resolved.error)
+            }
+            signedHeaders = signAwsRequest({
+                method,
+                url: params.url,
+                body: sentBody,
+                headers: signedHeaders,
+                credentials: resolved.credentials,
+            })
+        }
+
+        const fetchParams: FetchOptions = { method, headers: signedHeaders }
+
+        if (sentBody) {
+            fetchParams.body = sentBody
+        }
+
+        const canceled = this.organizationAdmission?.canceledRun(invocation)
+        if (canceled) {
+            return canceled
+        }
         const { fetchError, fetchResponse, fetchDuration } = await cdpTrackedFetch({
             url: params.url,
             fetchParams,
@@ -540,12 +611,6 @@ export class HogExecutorAsyncService {
                 : undefined
             const isNonFailure = isNonFailureStatus(fetchResponse?.status, nonFailureConfig)
 
-            const backoffMs = Math.min(
-                this.config.fetchBackoffBaseMs * result.invocation.state.attempts +
-                    Math.floor(Math.random() * this.config.fetchBackoffBaseMs),
-                this.config.fetchBackoffMaxMs
-            )
-
             const canRetry = isFetchResponseRetriable(fetchResponse, fetchError)
             const maxRetries = options?.maxFetchRetries ?? this.config.fetchRetries
             // `canRetry` only says the failure class is retriable. On the last attempt it is still
@@ -571,7 +636,12 @@ export class HogExecutorAsyncService {
                 await fetchResponse?.dump()
                 result.invocation.queueParameters = params
                 result.invocation.queuePriority = invocation.queuePriority + 1
-                result.invocation.queueScheduledAt = DateTime.utc().plus({ milliseconds: backoffMs })
+                result.invocation.queueScheduledAt = getNextRetryTime(
+                    this.config.fetchBackoffBaseMs,
+                    this.config.fetchBackoffMaxMs,
+                    result.invocation.state.attempts,
+                    parseRetryAfterMs(fetchResponse)
+                )
 
                 return result
             } else if (!isNonFailure) {

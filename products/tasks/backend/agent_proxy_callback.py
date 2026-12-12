@@ -20,7 +20,7 @@ from products.tasks.backend.logic.services.process_killed import (
 )
 from products.tasks.backend.logic.stream.budget_steer import BudgetSteerCapture
 from products.tasks.backend.logic.stream.event_ingest import _parse_budget_steer_properties
-from products.tasks.backend.metrics import observe_sandbox_process_killed
+from products.tasks.backend.metrics import observe_ended_run_credential_used, observe_sandbox_process_killed
 from products.tasks.backend.models import TaskRun
 from products.tasks.backend.presentation.serializers import (
     AgentProxyCallbackRequestSerializer,
@@ -109,10 +109,14 @@ class CallbackRequest:
         # is the agent-proxy. Require the shared secret so a sandbox cannot drive this callback directly
         # (bypassing the proxy's Redis sequencing/throttle). An unset secret fails closed except in
         # local dev/test, where no proxy deployment exists to share a secret with.
-        expected_secret = settings.AGENT_PROXY_CALLBACK_SECRET
-        if expected_secret:
-            provided_secret = request.headers.get("X-Agent-Proxy-Secret", "")
-            if not hmac.compare_digest(provided_secret, expected_secret):
+        accepted_secrets = [
+            secret
+            for secret in (settings.AGENT_PROXY_CALLBACK_SECRET, *settings.AGENT_PROXY_CALLBACK_SECRET_FALLBACKS)
+            if secret
+        ]
+        if accepted_secrets:
+            provided_secret = request.headers.get("X-Agent-Proxy-Secret", "").encode()
+            if not any(hmac.compare_digest(provided_secret, secret.encode()) for secret in accepted_secrets):
                 raise CallbackRejected(403, "Invalid agent-proxy callback secret")
         elif not (settings.DEBUG or settings.TEST):
             raise CallbackRejected(403, "Agent-proxy callback secret is not configured")
@@ -172,10 +176,13 @@ class AgentProxyCallbackDispatcher:
     def _load_run(self, *related: str) -> TaskRun | None:
         queryset = TaskRun.objects.select_related(*related) if related else TaskRun.objects.all()
         try:
-            return queryset.get(id=self.run_id, task_id=self.task_id, team_id=self.team_id)
+            run = queryset.get(id=self.run_id, task_id=self.task_id, team_id=self.team_id)
         except TaskRun.DoesNotExist:
             logger.warning("agent_proxy_callback.run_not_found", extra={"run_id": self.run_id})
             return None
+        if run.is_terminal:
+            observe_ended_run_credential_used(surface="agent_proxy_callback")
+        return run
 
     def _heartbeat(self) -> CallbackOutcome:
         if not self.callback.data["agent_active"]:

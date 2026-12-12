@@ -9,10 +9,11 @@ from requests import Request, Response
 
 from products.warehouse_sources.sources.omni.settings import (
     DEFAULT_PAGE_SIZE,
+    EMAIL_ONLY_USERS_PAGE_SIZE,
     FANOUT_ENDPOINTS,
+    ORG_KEY_ENDPOINTS,
     PARTITION_KEYS,
     PRIMARY_KEYS,
-    SCIM_ENDPOINTS,
 )
 from products.warehouse_sources.sources.sdk import (
     BasePaginator,
@@ -41,7 +42,7 @@ HOST_NOT_ALLOWED_ERROR = "Omni host is not allowed"
 
 @dataclasses.dataclass(frozen=True)
 class OmniResumeConfig:
-    # Documents/Folders/Schedules resume via an opaque `nextCursor`; the SCIM Users/UserGroups
+    # Documents/Folders/Schedules resume via an opaque `nextCursor`; the SCIM Users/UserGroups/EmbedUsers
     # endpoints resume via a numeric `startIndex`; fan-out endpoints resume via the framework's
     # per-parent state. Only one is ever populated for a given endpoint.
     cursor: Optional[str] = None
@@ -360,12 +361,151 @@ def get_resource(
             "table_format": "delta",
         }
 
+    if name == "AiConversations":
+        endpoint = {
+            "path": "/v1/ai/conversations",
+            "paginator": OmniPageInfoPaginator(),
+            "data_selector": "records",
+        }
+        return {
+            "name": name,
+            "table_name": "ai_conversations",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "Labels":
+        endpoint = {
+            "path": "/v1/labels",
+            "paginator": SinglePagePaginator(),
+            "data_selector": "labels",
+        }
+        return {
+            "name": name,
+            "table_name": "labels",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "UserModelRoles":
+        endpoint = {
+            "path": "/v1/users/{userId}/model-roles",
+            "paginator": SinglePagePaginator(),
+            "data_selector": "results",
+        }
+        return {
+            "name": name,
+            "table_name": "user_model_roles",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "UserGroupModelRoles":
+        endpoint = {
+            "path": "/v1/user-groups/{userGroupId}/model-roles",
+            "paginator": SinglePagePaginator(),
+            "data_selector": "results",
+        }
+        return {
+            "name": name,
+            "table_name": "user_group_model_roles",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "FolderPermissions":
+        endpoint = {
+            "path": "/v1/folders/{folderId}/permissions",
+            "paginator": SinglePagePaginator(),
+            "data_selector": "permits",
+        }
+        return {
+            "name": name,
+            "table_name": "folder_permissions",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "DocumentFavorites":
+        endpoint = {
+            "path": "/v1/documents/{documentId}/favorites",
+            "params": {"sortDirection": "asc"},
+            "paginator": OmniPageInfoPaginator(),
+            "data_selector": "records",
+        }
+        return {
+            "name": name,
+            "table_name": "document_favorites",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "DocumentDrafts":
+        # The response is a bare array of the document's drafts, at most one per branch.
+        endpoint = {
+            "path": "/v1/documents/{documentId}/drafts",
+            "paginator": SinglePagePaginator(),
+        }
+        return {
+            "name": name,
+            "table_name": "document_drafts",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "EmbedUsers":
+        endpoint = {
+            "path": "/scim/v2/embed/users",
+            "paginator": OmniScimPaginator(),
+            "data_selector": "Resources",
+        }
+        return {
+            "name": name,
+            "table_name": "embed_users",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
+    if name == "EmailOnlyUsers":
+        endpoint = {
+            "path": "/v1/users/email-only",
+            "params": {"sortDirection": "asc"},
+            "paginator": OmniPageInfoPaginator(page_size=EMAIL_ONLY_USERS_PAGE_SIZE),
+            "data_selector": "records",
+        }
+        return {
+            "name": name,
+            "table_name": "email_only_users",
+            "write_disposition": "replace",
+            "endpoint": endpoint,
+            "table_format": "delta",
+        }
+
     raise ValueError(f"Unknown Omni endpoint: {name}")
 
 
 def _add_principal_id(row: dict[str, Any]) -> dict[str, Any]:
     # Users carry `userId` and groups carry `userGroupId`; the combined `id` is deprecated.
     row["principalId"] = row.get("userId") or row.get("userGroupId") or row.get("id")
+    return row
+
+
+def _add_role_source(row: dict[str, Any]) -> dict[str, Any]:
+    # `from` says where a role comes from; only group roles name a group. The empty string keeps
+    # the primary key non-null for direct and connection base roles.
+    source = row.get("from")
+    if not isinstance(source, dict):
+        source = {}
+    row["roleSource"] = source.get("type")
+    row["sourceUserGroupId"] = source.get("miniUuid") or ""
     return row
 
 
@@ -411,8 +551,10 @@ def _fanout_resource(
     )
     child = next(r for r in resources if getattr(r, "name", None) == endpoint)
     child = child.add_map(rename_parent_fields(fanout.parent_name, fanout.parent_field_renames))
-    if endpoint == "DocumentPermissions":
+    if endpoint in ("DocumentPermissions", "FolderPermissions"):
         child = child.add_map(_add_principal_id)
+    elif endpoint == "UserModelRoles":
+        child = child.add_map(_add_role_source)
     return child
 
 
@@ -463,7 +605,7 @@ def validate_credentials(
 
 def get_key_scope(host: str, api_key: str) -> Optional[str]:
     """Return the caller's API key scope (``"organization"`` or ``"user"``) via ``/v1/whoami``, or
-    ``None`` if it can't be determined (used to warn that SCIM endpoints need an Organization key,
+    ``None`` if it can't be determined (used to warn that some endpoints need an Organization key,
     since Personal Access Tokens are documented as unsupported for them)."""
     try:
         base_api_url = _base_api_url(host)
@@ -483,14 +625,14 @@ def get_key_scope(host: str, api_key: str) -> Optional[str]:
 
 def get_endpoint_permissions(host: str, api_key: str, endpoints: list[str]) -> dict[str, str | None]:
     result: dict[str, str | None] = dict.fromkeys(endpoints)
-    scim_requested = [name for name in endpoints if name in SCIM_ENDPOINTS]
-    if not scim_requested:
+    org_key_requested = [name for name in endpoints if name in ORG_KEY_ENDPOINTS]
+    if not org_key_requested:
         return result
 
     key_scope = get_key_scope(host, api_key)
     if key_scope == "user":
-        reason = "Requires an Organization API key — Personal Access Tokens can't access SCIM user/group endpoints."
-        for name in scim_requested:
+        reason = "Requires an Organization API key. Personal Access Tokens can't read this table."
+        for name in org_key_requested:
             result[name] = reason
     return result
 
@@ -537,8 +679,8 @@ def omni_source(
                 initial_paginator_state = {"start_index": resume_config.start_index}
 
     def save_checkpoint(state: Optional[dict[str, Any]]) -> None:
-        # Connections and UserAttributes use SinglePagePaginator and never report a resume state,
-        # so this is a no-op for them.
+        # Connections, UserAttributes and Labels use SinglePagePaginator and never report a resume
+        # state, so this is a no-op for them.
         if not state:
             return
         if is_fanout:

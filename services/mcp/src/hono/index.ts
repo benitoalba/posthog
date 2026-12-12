@@ -2,14 +2,18 @@ import { serve } from '@hono/node-server'
 import Redis from 'ioredis'
 
 import { getCustomApiBaseUrl, isLocalApi } from '@/lib/constants'
+import { getPostHogClient } from '@/lib/posthog/client'
 
 import { createApp } from './app'
+import { recordCaptureLosses } from './capture-losses'
 import { installHttpDispatcher } from './http-dispatcher'
 import { redisOperationsTotal } from './metrics'
 import { connectRedis } from './redis-connection'
 import { registerShutdownHandlers } from './shutdown'
+import { initTracing } from './tracing'
 
 installHttpDispatcher()
+const tracing = initTracing()
 
 const PORT = parseInt(process.env.PORT || '3001', 10)
 const HOST = process.env.HOST || '0.0.0.0'
@@ -56,6 +60,8 @@ async function main(): Promise<void> {
         process.exit(1)
     }
 
+    recordCaptureLosses(getPostHogClient())
+
     const { app, lifecycle, warmup } = createApp(redis as unknown as Parameters<typeof createApp>[0])
 
     await warmup()
@@ -69,7 +75,7 @@ async function main(): Promise<void> {
         }
     })
 
-    registerShutdownHandlers({ server, lifecycle, redis })
+    registerShutdownHandlers({ server, lifecycle, redis, tracing })
 }
 
 main().catch((err) => {

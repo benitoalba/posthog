@@ -19,7 +19,11 @@ class MailerLiteEndpointConfig:
     fanout: Optional[DependentEndpointConfig] = None
     # Runs on each fan-out parent row before the child binds to it; a list return explodes the row.
     parent_data_map: Optional[Callable[[dict[str, Any]], dict[str, Any] | list[dict[str, Any]]]] = None
+    # Runs on each child row after the parent fields are attached; a list return explodes the row.
+    row_map: Optional[Callable[[dict[str, Any]], dict[str, Any] | list[dict[str, Any]]]] = None
     page_size: int = PAGE_SIZE
+    # Lookup endpoints return their whole list in one response and document no `limit` param.
+    paginated: bool = True
     # Unused (every endpoint is full refresh); kept so the config satisfies FanoutEndpointLike.
     incremental_fields: list[Any] = field(default_factory=list)
     default_incremental_field: Optional[str] = None
@@ -44,8 +48,44 @@ _SHOP_FANOUT = DependentEndpointConfig(
 )
 
 
+def _form_subscribers(form_type: str) -> MailerLiteEndpointConfig:
+    # Defaults `filter[status]` to `active`, like the group and segment membership endpoints.
+    return MailerLiteEndpointConfig(
+        name=f"forms_{form_type}_subscribers",
+        path="/forms/{form_id}/subscribers",
+        partition_key="created_at",
+        primary_keys=["form_id", "id"],
+        fanout=DependentEndpointConfig(
+            parent_name=f"forms_{form_type}",
+            resolve_param="form_id",
+            resolve_field="id",
+            include_from_parent=["id"],
+            parent_field_renames={"id": "form_id"},
+            child_response_actions=_CHILD_404_IGNORE,
+        ),
+    )
+
+
 def _explode_automation_statuses(automation: dict[str, Any]) -> list[dict[str, Any]]:
     return [{**automation, "activity_status": status} for status in AUTOMATION_ACTIVITY_STATUSES]
+
+
+# The shop products list carries each product's `variants` and `categories` inline, so the variant
+# and category join tables come from that one listing rather than a request per product or category.
+def _explode_product_variants(product: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {**variant, "shop_id": product.get("shop_id"), "product_id": product.get("id")}
+        for variant in product.get("variants") or []
+        if isinstance(variant, dict)
+    ]
+
+
+def _explode_product_categories(product: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {"shop_id": product.get("shop_id"), "category_id": category.get("id"), "product_id": product.get("id")}
+        for category in product.get("categories") or []
+        if isinstance(category, dict)
+    ]
 
 
 # MailerLite's current API (https://connect.mailerlite.com/api) exposes no server-side
@@ -203,6 +243,44 @@ MAILERLITE_ENDPOINTS: dict[str, MailerLiteEndpointConfig] = {
         partition_key="created_at",
         primary_keys=["shop_id", "id"],
         fanout=_SHOP_FANOUT,
+    ),
+    "ecommerce_customers": MailerLiteEndpointConfig(
+        name="ecommerce_customers",
+        path="/ecommerce/shops/{shop_id}/customers",
+        partition_key="created_at",
+        primary_keys=["shop_id", "id"],
+        fanout=_SHOP_FANOUT,
+    ),
+    "ecommerce_product_variants": MailerLiteEndpointConfig(
+        name="ecommerce_product_variants",
+        path="/ecommerce/shops/{shop_id}/products",
+        # Variant objects carry no creation timestamp.
+        partition_key=None,
+        primary_keys=["shop_id", "product_id", "id"],
+        fanout=_SHOP_FANOUT,
+        row_map=_explode_product_variants,
+    ),
+    "ecommerce_category_products": MailerLiteEndpointConfig(
+        name="ecommerce_category_products",
+        path="/ecommerce/shops/{shop_id}/products",
+        partition_key=None,
+        primary_keys=["shop_id", "category_id", "product_id"],
+        fanout=_SHOP_FANOUT,
+        row_map=_explode_product_categories,
+    ),
+    # The forms list is split by type, so each type's signups come through that type's form table.
+    "forms_popup_subscribers": _form_subscribers("popup"),
+    "forms_embedded_subscribers": _form_subscribers("embedded"),
+    "forms_promotion_subscribers": _form_subscribers("promotion"),
+    "timezones": MailerLiteEndpointConfig(
+        name="timezones",
+        path="/timezones",
+        paginated=False,
+    ),
+    "campaign_languages": MailerLiteEndpointConfig(
+        name="campaign_languages",
+        path="/campaigns/languages",
+        paginated=False,
     ),
 }
 

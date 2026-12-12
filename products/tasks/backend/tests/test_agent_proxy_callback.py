@@ -88,6 +88,23 @@ class TestAgentProxyCallback(TestCase):
         # Correct secret passes the gate and reaches body handling (empty body is a 400, not a 403).
         self.assertEqual(self._post({}, token=self._token(), secret="proxy-only-secret").status_code, 400)
 
+    @parameterized.expand(
+        [
+            ("primary", "new,secret", 400),
+            ("primary_fragment", "new", 403),
+            ("fallback_after_non_ascii_fallback", "old-secret", 400),
+            ("empty_fallback_without_header", None, 403),
+            ("non_ascii_secret", "sécret", 403),
+        ]
+    )
+    @override_settings(
+        AGENT_PROXY_CALLBACK_SECRET="new,secret",
+        AGENT_PROXY_CALLBACK_SECRET_FALLBACKS=["öld-secret", "old-secret", ""],
+    )
+    def test_callback_secret_with_fallbacks(self, _name: str, sent: str | None, expected_status: int) -> None:
+        response = self._post({}, token=self._token(), secret=sent)
+        self.assertEqual(response.status_code, expected_status)
+
     @override_settings(AGENT_PROXY_CALLBACK_SECRET=None, DEBUG=False, TEST=False)
     def test_callback_fails_closed_when_secret_unset_outside_dev(self) -> None:
         # Production with no secret provisioned: the endpoint refuses even a valid ingest JWT
@@ -284,6 +301,29 @@ class TestAgentProxyCallback(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["dispatched"])
         heartbeat.assert_called_once_with(agent_active=True, force=bool(activity_started))
+
+    @parameterized.expand(
+        [
+            ("live_run", TaskRun.Status.IN_PROGRESS, 0),
+            ("completed_run", TaskRun.Status.COMPLETED, 1),
+            ("failed_run", TaskRun.Status.FAILED, 1),
+            ("cancelled_run", TaskRun.Status.CANCELLED, 1),
+        ]
+    )
+    def test_callback_for_an_ended_run_is_counted_and_still_served(
+        self, _name: str, run_status: str, expected_count: int
+    ) -> None:
+        TaskRun.objects.filter(id=self.task_run.id).update(status=run_status)
+        labels = {"surface": "agent_proxy_callback"}
+        metric = "posthog_tasks_ended_run_credential_used_total"
+        counted_before = REGISTRY.get_sample_value(metric, labels) or 0
+
+        with patch.object(TaskRun, "heartbeat_workflow"):
+            response = self._post(self._body(kind="heartbeat", agent_active=True), token=self._token())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["dispatched"])
+        self.assertEqual((REGISTRY.get_sample_value(metric, labels) or 0) - counted_before, expected_count)
 
     def test_heartbeat_not_dispatched_when_inactive(self) -> None:
         with patch.object(TaskRun, "heartbeat_workflow") as heartbeat:

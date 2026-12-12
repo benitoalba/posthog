@@ -3,7 +3,7 @@
  * MCP service uses these Zod schemas for generated tool handlers.
  * To regenerate: hogli build:openapi
  *
- * PostHog API - MCP 19 enabled ops
+ * PostHog API - MCP 20 enabled ops
  * OpenAPI spec version: 1.0.0
  */
 import * as zod from 'zod'
@@ -54,6 +54,51 @@ export const DashboardTemplatesRetrieveParams = () => zod.object({
         ),
 })
 
+/**
+ * List the project's boards, filtered and ordered as asked, the ones you viewed most recently first by default. Rows leave out the document.
+ */
+export const DashboardV2BoardsListParams = () => zod.object({
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
+})
+
+export const dashboardV2BoardsListQueryCreatedByMax = 4000
+
+export const dashboardV2BoardsListQueryLimitMax = 100
+
+export const dashboardV2BoardsListQueryOrderDefault = `-last_viewed_at`
+
+export const dashboardV2BoardsListQuerySearchMax = 400
+
+export const DashboardV2BoardsListQueryParams = () => zod.object({
+    created_by: zod
+        .string()
+        .max(dashboardV2BoardsListQueryCreatedByMax)
+        .optional()
+        .describe('Only boards created by these users: comma-separated user UUIDs.'),
+    limit: zod
+        .number()
+        .max(dashboardV2BoardsListQueryLimitMax)
+        .optional()
+        .describe('Number of results to return per page.'),
+    offset: zod.number().optional().describe('The initial index from which to return the results.'),
+    order: zod
+        .string()
+        .min(1)
+        .default(dashboardV2BoardsListQueryOrderDefault)
+        .describe(
+            'How to order the boards. A leading `-` puts the latest first.\n\n\* `-last_modified_at` - Last saved, newest first\n\* `last_modified_at` - Last saved, oldest first\n\* `-last_viewed_at` - Last viewed by me, newest first\n\* `last_viewed_at` - Last viewed by me, oldest first\n\* `title` - Name, A to Z\n\* `-title` - Name, Z to A'
+        ),
+    search: zod
+        .string()
+        .max(dashboardV2BoardsListQuerySearchMax)
+        .optional()
+        .describe('Only boards whose title contains this text.'),
+})
+
 export const DashboardsListParams = () => zod.object({
     project_id: zod
         .string()
@@ -89,6 +134,12 @@ export const DashboardsListQueryParams = () => zod.object({
         .optional()
         .describe(
             "Optional. Match against dashboard `name`, `description`, and tag names. Returns exact (case-insensitive substring) matches only; if no exact match exists, returns similar (fuzzy trigram — typos, transpositions, prefix-as-you-type) matches instead. Results are then ordered by relevance, then pinned status, then name; each result's `search_match_type` is `exact` or `similar`. When omitted, dashboards are ordered by pinned status then alphabetical name. Capped at 200 characters; longer queries return a 400 error."
+        ),
+    tags: zod
+        .string()
+        .optional()
+        .describe(
+            'Optional. Return only dashboards with at least one of these tags, as a JSON array, e.g. `[\"a\",\"b\"]`.'
         ),
 })
 
@@ -261,6 +312,12 @@ export const DashboardsRetrieveQueryParams = () => zod.object({
         .optional()
         .describe(
             'Opt in to receiving the deprecated `dashboards` field in insight payloads. Once opt-in enforcement is enabled, API-token callers stop receiving it by default; use `dashboard_tiles` instead.'
+        ),
+    omit_tile_results: zod
+        .boolean()
+        .optional()
+        .describe(
+            "When true, return the layout and tile metadata without each insight tile's result, to be read separately through stream_query_results with cached_first. Only honored where dashboard-v2 is on. Elsewhere, and by default, tiles carry their cached results."
         ),
     variables_override: zod
         .string()
